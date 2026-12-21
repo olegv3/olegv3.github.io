@@ -50,6 +50,24 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
   var enc = new TextEncoder();
   var b64d = function (s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; };
   var b64e = function (u) { var s = ""; for (var i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+  // Unlock access logging (fire-and-forget; never blocks or slows unlocking; never sends the password)
+  var LOG_URL = "https://hd-dash-logger-production.up.railway.app/log";
+  function bid() {
+    var b = null;
+    try { b = localStorage.getItem("hd_bid"); } catch (e) {}
+    if (!b) {
+      try { b = (crypto.randomUUID ? crypto.randomUUID() : "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)); } catch (e) { b = "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+      try { localStorage.setItem("hd_bid", b); } catch (e) {}
+    }
+    return b;
+  }
+  function beacon(ev) {
+    try {
+      var tz = ""; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
+      var body = JSON.stringify({ event: ev, region: location.hash.indexOf("nh") >= 0 ? "nh" : "ny", bid: bid(), path: location.pathname + location.hash, ua: navigator.userAgent, tz: tz, screen: screen.width + "x" + screen.height });
+      fetch(LOG_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: body, keepalive: true, credentials: "omit" }).catch(function () {});
+    } catch (e) {}
+  }
   var M = null;
   function getM() { return M ? Promise.resolve(M) : fetch("data/m.json", { cache: "no-cache" }).then(function (r) { if (!r.ok) throw new Error("manifest " + r.status); return r.json(); }).then(function (m) { M = m; return m; }); }
   function derive(pw, m) {
@@ -98,7 +116,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
   window.addEventListener("hashchange", function () { location.reload(); });
   if (!window.crypto || !crypto.subtle || typeof DecompressionStream === "undefined") { showLock("This browser is too old to open the dashboard."); $("go").disabled = true; return; }
   getM().then(function () {
-    return fromStore().then(function (key) { return check(key).then(function (info) { return start(key, info); }); })
+    return fromStore().then(function (key) { return check(key).then(function (info) { beacon("session_open"); return start(key, info); }); })
       .catch(function () { try { localStorage.removeItem(LS); sessionStorage.removeItem(LS); } catch (e) {} showLock(""); });
   }).catch(function () { showLock("Could not load. Check your connection and reload."); });
   $("f").addEventListener("submit", function (ev) {
@@ -111,9 +129,10 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
         var v = JSON.stringify({ salt: M.salt, k: b64e(new Uint8Array(raw)) });
         try { sessionStorage.setItem(LS, v); if ($("keep").checked) localStorage.setItem(LS, v); else localStorage.removeItem(LS); } catch (e) {}
         $("pw").value = "";
+        beacon("unlock");
         return start(key, info);
       });
-    }, function () { $("pw").value = ""; showLock("Wrong password. Try again."); });
+    }, function () { $("pw").value = ""; beacon("failed_unlock"); showLock("Wrong password. Try again."); });
   });
 })();
 </script>
