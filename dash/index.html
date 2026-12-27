@@ -150,25 +150,97 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
     if (o.salt !== M.salt) return Promise.reject(new Error("stale"));
     return crypto.subtle.importKey("raw", b64d(o.k), { name: "AES-GCM" }, false, ["decrypt"]);
   }
+  if (!window.crypto || !crypto.subtle || typeof DecompressionStream === "undefined") { showLock("This browser is too old to open the dashboard."); $("go").disabled = true; return; }
+  // Per-user passwords: the Railway logger checks the entered password against the per-user list and, on success,
+  // returns the master key used to decrypt the dashboard. The entered password is sent only to /unlock (HTTPS)
+  // and kept in this browser's saved session so it can be re-checked on the next visit (revoked users get signed out).
+  var UNLOCK_URL = LOG_URL.replace(/\/log$/, "/unlock");
+  var UNLOCK_TIMEOUT_MS = 8000;
+  function clearStore() { try { localStorage.removeItem(LS); sessionStorage.removeItem(LS); } catch (e) {} }
+  function serverUnlock(pw, ev) {
+    // Resolves { kind: "ok", key, user } | { kind: "denied" } | { kind: "limited", message } | { kind: "down" }
+    return new Promise(function (resolve) {
+      var done = false;
+      var finish = function (v) { if (done) return; done = true; resolve(v); };
+      var ctrl = null; try { ctrl = typeof AbortController !== "undefined" ? new AbortController() : null; } catch (e) {}
+      var timer = setTimeout(function () { try { if (ctrl) ctrl.abort(); } catch (e) {} finish({ kind: "down" }); }, UNLOCK_TIMEOUT_MS);
+      var tz = ""; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
+      var body = JSON.stringify({ password: pw, event: ev, region: activeRegion(), bid: bid(), path: location.pathname + location.hash, ua: navigator.userAgent, tz: tz, screen: screen.width + "x" + screen.height });
+      try {
+        fetch(UNLOCK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: body, credentials: "omit", cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+          .then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (j) {
+              clearTimeout(timer);
+              if (r.status === 429) return finish({ kind: "limited", message: (j && j.message) || "Too many wrong passwords. Please wait 15 minutes and try again." });
+              if (r.status === 401 || r.status === 403) return finish({ kind: "denied" });
+              if (r.ok && j && j.ok && typeof j.key === "string" && j.key) return finish({ kind: "ok", key: j.key, user: j.user || "" });
+              finish({ kind: "down" }); // 5xx / 404 / unexpected -> local fallback
+            });
+          }, function () { clearTimeout(timer); finish({ kind: "down" }); });
+      } catch (e) { clearTimeout(timer); finish({ kind: "down" }); }
+    });
+  }
+  function readStore() {
+    var raw = null; try { raw = localStorage.getItem(LS) || sessionStorage.getItem(LS); } catch (e) {}
+    if (!raw) return null;
+    try { var o = JSON.parse(raw); return o && o.salt === M.salt && o.k ? o : null; } catch (e) { return null; }
+  }
+  function storedKey(o) { return crypto.subtle.importKey("raw", b64d(o.k), { name: "AES-GCM" }, false, ["decrypt"]); }
+  function saveStore(key, pw, user) {
+    return crypto.subtle.exportKey("raw", key).then(function (raw) {
+      var v = JSON.stringify({ salt: M.salt, k: b64e(new Uint8Array(raw)), pw: pw, user: user || "" });
+      try { sessionStorage.setItem(LS, v); if ($("keep").checked) localStorage.setItem(LS, v); else localStorage.removeItem(LS); } catch (e) {}
+    });
+  }
+  function openDash(key, info, ev, alreadyLogged) {
+    return (hashRegion() ? Promise.resolve() : detectRegion()).then(function () { if (!alreadyLogged) beacon(ev); return start(key, info); });
+  }
   window.addEventListener("hashchange", function () { location.reload(); });
   if (!window.crypto || !crypto.subtle || typeof DecompressionStream === "undefined") { showLock("This browser is too old to open the dashboard."); $("go").disabled = true; return; }
   getM().then(function () {
-    return fromStore().then(function (key) { return check(key).then(function (info) { return (hashRegion() ? Promise.resolve() : detectRegion()).then(function () { beacon("session_open"); return start(key, info); }); }); })
-      .catch(function () { try { localStorage.removeItem(LS); sessionStorage.removeItem(LS); } catch (e) {} showLock(""); });
+    var o = readStore();
+    if (!o) { showLock(""); return; }
+    var localOpen = function () {
+      // Railway unreachable (or an older saved session without the password): use the saved key locally.
+      return storedKey(o).then(function (key) { return check(key).then(function (info) { return openDash(key, info, "session_open", false); }); })
+        .catch(function () { clearStore(); showLock(""); });
+    };
+    if (typeof o.pw !== "string" || !o.pw) return localOpen();
+    return serverUnlock(o.pw, "session_open").then(function (res) {
+      if (res.kind === "denied") { clearStore(); showLock(""); return; }
+      if (res.kind === "ok") {
+        return derive(res.key, M).then(function (key) { return check(key).then(function (info) { return openDash(key, info, "session_open", true); }); })
+          .catch(function () { clearStore(); showLock(""); });
+      }
+      return localOpen();
+    });
   }).catch(function () { showLock("Could not load. Check your connection and reload."); });
   $("f").addEventListener("submit", function (ev) {
     ev.preventDefault();
     var pw = $("pw").value; if (!pw) return;
     $("go").disabled = true; $("go").textContent = "Unlocking…"; $("err").textContent = "";
-    var key;
-    getM().then(function (m) { return derive(pw, m); }).then(function (k) { key = k; return check(k); }).then(function (info) {
-      return crypto.subtle.exportKey("raw", key).then(function (raw) {
-        var v = JSON.stringify({ salt: M.salt, k: b64e(new Uint8Array(raw)) });
-        try { sessionStorage.setItem(LS, v); if ($("keep").checked) localStorage.setItem(LS, v); else localStorage.removeItem(LS); } catch (e) {}
-        $("pw").value = "";
-        return (hashRegion() ? Promise.resolve() : detectRegion()).then(function () { beacon("unlock"); return start(key, info); });
+    var logged = false;
+    getM().then(function (m) {
+      return serverUnlock(pw, "unlock").then(function (res) {
+        if (res.kind === "limited") { var e1 = new Error("limited"); e1.limited = res.message; throw e1; }
+        if (res.kind === "denied") { var e2 = new Error("denied"); e2.denied = true; throw e2; }
+        if (res.kind === "ok") { logged = true; return derive(res.key, m).then(function (k) { return { key: k, user: res.user }; }); }
+        // Railway unreachable: fall back to local decryption with the entered password (master password only).
+        return derive(pw, m).then(function (k) { return { key: k, user: "" }; });
       });
-    }, function () { $("pw").value = ""; beacon("failed_unlock"); showLock("Wrong password. Try again."); });
+    }).then(function (got) {
+      return check(got.key).then(function (info) {
+        return saveStore(got.key, pw, got.user).then(function () {
+          $("pw").value = "";
+          return openDash(got.key, info, "unlock", logged);
+        });
+      });
+    }).catch(function (err) {
+      $("pw").value = "";
+      if (err && err.limited) { showLock(err.limited); return; }
+      if (!(err && err.denied) && !logged) beacon("failed_unlock");
+      showLock("Wrong password. Try again.");
+    });
   });
 })();
 </script>
