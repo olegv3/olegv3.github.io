@@ -283,7 +283,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
         var mark = "nd_geo_reload";
         var prev = null; try { prev = sessionStorage.getItem(mark); } catch (e) {}
         if (prev === v) return; // already reloaded for this answer; avoid loops
-        try { sessionStorage.setItem(mark, v); } catch (e) {}
+        try { sessionStorage.setItem(mark, v); sessionStorage.setItem("nd_gps_auto_reload", "1"); } catch (e) {}
         location.reload();
       }
     }).catch(function () {});
