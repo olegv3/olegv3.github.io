@@ -7,6 +7,7 @@
 <meta name="googlebot" content="noindex, nofollow, noarchive">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
+<link rel="preconnect" href="https://hd-dash-logger-production.up.railway.app" crossorigin="anonymous">
 <title>Next Drop</title>
 <meta name="apple-mobile-web-app-title" content="Next Drop">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
@@ -32,9 +33,13 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
 .out{font-size:14px;color:#6B6B6B;background:transparent;border:1px solid #D0D0D0;border-radius:999px;min-height:36px;padding:0 14px;cursor:pointer}
 .msg{text-align:center;padding:40px 16px;color:#6B6B6B;font-size:15px}
 @media (prefers-color-scheme: dark){.card,.tab,.out{border-color:#3C3C3C}.card button,.tab.on{background:#F2F2F2;color:#181818}}
+.splash{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;background:#fff;padding:20px}
+.splash-brand{font-size:28px;font-weight:700;letter-spacing:-.02em;color:#4F46E5;margin-bottom:8px}
+@media(prefers-color-scheme:dark){.splash{background:#181818}.splash-brand{color:#A5B4FC}}
 </style>
 </head>
 <body>
+<div class="msg splash" id="msg" role="status" aria-live="polite"><div><div class="splash-brand">Next Drop</div><div>Loading…</div></div></div>
 <div id="lock" class="wrap" hidden>
   <form class="card" id="f" autocomplete="on" action="#" onsubmit="return false">
     <h1>Next Drop</h1>
@@ -47,7 +52,6 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
   </form>
 </div>
 <nav class="bar" id="bar" hidden></nav>
-<div class="msg" id="msg" hidden>Loading…</div>
 <div id="root"></div>
 <script>
 (function () {
@@ -83,9 +87,30 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
   }
   function dec(key, iv, b64) { return crypto.subtle.decrypt({ name: "AES-GCM", iv: b64d(iv) }, key, b64d(b64)); }
   function gunzip(buf) { return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer(); }
+  // Encrypted active-region files can download while the saved session is being checked.
+  // Nothing is decrypted or displayed until the normal unlock flow succeeds.
+  var prefetched = {};
+  function fetchData(name) {
+    var f = M.files[name];
+    return Promise.all(f.parts.map(function (p) { return fetch("data/" + p, { cache: "no-cache" }).then(function (r) { if (!r.ok) throw new Error(p + " " + r.status); return r.text(); }); }));
+  }
+  function prefetchRegion() {
+    (hashRegion() ? Promise.resolve() : detectRegion()).then(function () {
+      var name = region();
+      if (!prefetched[name]) {
+        prefetched[name] = fetchData(name);
+        prefetched[name].catch(function () {});
+      }
+    }).catch(function () {});
+  }
   function load(key, name) {
     var f = M.files[name];
-    return Promise.all(f.parts.map(function (p) { return fetch("data/" + p, { cache: "no-cache" }).then(function (r) { if (!r.ok) throw new Error(p + " " + r.status); return r.text(); }); }))
+    var pending = prefetched[name];
+    if (pending) {
+      delete prefetched[name];
+      pending = pending.catch(function () { return fetchData(name); });
+    } else pending = fetchData(name);
+    return pending
       .then(function (txt) { return dec(key, f.iv, txt.join("")); }).then(gunzip);
   }
   function check(key) { return dec(key, M.chk.iv, M.chk.b64).then(function (b) { return JSON.parse(new TextDecoder().decode(b)); }); }
@@ -134,13 +159,65 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
     $("lock").hidden = true; $("msg").hidden = false; $("msg").textContent = "Loading…";
     $("bar").hidden = true; // region buttons removed; Sign out lives in the dashboard itself
     var ready = hashRegion() ? Promise.resolve() : detectRegion();
-    var packs = []; for (var i = 0; i < M.packs; i++) packs.push(load(key, "p" + i));
-    return ready.then(function () { return Promise.all([Promise.all(packs), load(key, region())]); }).then(function (res) {
+    return ready.then(function () { return load(key, region()); }).then(function (buf) {
       var P = {};
-      res[0].forEach(function (buf) { var m = JSON.parse(new TextDecoder().decode(buf)); for (var k in m) P[k] = "data:image/jpeg;base64," + m[k]; });
       window.__PHOTOS__ = P;
-      var url = URL.createObjectURL(new Blob([res[1]], { type: "text/javascript" }));
-      var s = document.createElement("script"); s.src = url; s.onload = function () { $("msg").hidden = true; }; document.body.appendChild(s);
+      window.__ND_PHOTOS_DONE__ = false;
+      var startedPhotos = false, mounted = false;
+      function startPhotos() {
+        if (startedPhotos) return;
+        startedPhotos = true;
+        var remaining = [];
+        for (var i = 0; i < M.packs; i++) remaining.push(i);
+        var map = window.__ND_PP__ || {};
+        function nextPack() {
+          var wanted = window.__ND_PHOTO_WANTED__ || {};
+          for (var k in wanted) {
+            if (P[k]) { delete wanted[k]; continue; }
+            var idx = map[k];
+            if (typeof idx === "number") {
+              var at = remaining.indexOf(idx);
+              if (at >= 0) return remaining.splice(at, 1)[0];
+            }
+          }
+          return remaining.length ? remaining.shift() : undefined;
+        }
+        function worker() {
+          var i = nextPack();
+          if (i === undefined) return Promise.resolve();
+          var name = "p" + i;
+          return load(key, name).catch(function () {
+            return new Promise(function (resolve) { setTimeout(resolve, 1000); }).then(function () { return load(key, name); });
+          }).then(function (b) {
+            var m = JSON.parse(new TextDecoder().decode(b));
+            for (var k in m) P[k] = "data:image/jpeg;base64," + m[k];
+            window.dispatchEvent(new Event("nd-photos"));
+          }).catch(function () { /* Direct high-resolution images remain available. */ }).then(function () {
+            return new Promise(function (resolve) { setTimeout(resolve, 0); }).then(worker);
+          });
+        }
+        var count = Math.min(2, remaining.length), jobs = [];
+        for (var j = 0; j < count; j++) jobs.push(worker());
+        Promise.all(jobs).then(function () {
+          window.__ND_PHOTOS_DONE__ = true;
+          window.dispatchEvent(new Event("nd-photos"));
+        });
+      }
+      function shown() {
+        if (mounted) return;
+        mounted = true;
+        $("msg").hidden = true;
+        var later = function () { setTimeout(startPhotos, 150); };
+        if (window.requestAnimationFrame) window.requestAnimationFrame(function () { window.requestAnimationFrame(later); });
+        else later();
+        setTimeout(startPhotos, 2500); // background tabs may pause animation frames
+      }
+      window.__ND_READY__ = shown;
+      var url = URL.createObjectURL(new Blob([buf], { type: "text/javascript" }));
+      var s = document.createElement("script"); s.async = true; s.src = url;
+      s.onload = function () { URL.revokeObjectURL(url); if (!window.__ND_SIGNALS_READY__) shown(); else setTimeout(shown, 5000); };
+      s.onerror = function () { $("msg").textContent = "Could not load. Check your connection and reload."; };
+      document.body.appendChild(s);
     });
   }
   function fromStore() {
@@ -200,6 +277,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
   getM().then(function () {
     var o = readStore();
     if (!o) { showLock(""); return; }
+    prefetchRegion();
     var localOpen = function () {
       // Railway unreachable (or an older saved session without the password): use the saved key locally.
       return storedKey(o).then(function (key) { return check(key).then(function (info) { return openDash(key, info, "session_open", false); }); })
