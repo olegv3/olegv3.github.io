@@ -95,13 +95,11 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
     return Promise.all(f.parts.map(function (p) { return fetch("data/" + p, { cache: "no-cache" }).then(function (r) { if (!r.ok) throw new Error(p + " " + r.status); return r.text(); }); }));
   }
   function prefetchRegion() {
-    (hashRegion() ? Promise.resolve() : detectRegion()).then(function () {
-      var name = region();
-      if (!prefetched[name]) {
-        prefetched[name] = fetchData(name);
-        prefetched[name].catch(function () {});
-      }
-    }).catch(function () {});
+    var name = localRegion() === "nh" ? "r2" : "r1";
+    if (!prefetched[name]) {
+      prefetched[name] = fetchData(name);
+      prefetched[name].catch(function () {});
+    }
   }
   function load(key, name) {
     var f = M.files[name];
@@ -153,13 +151,16 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
     return autoPromise;
   }
   function activeRegion() { return hashRegion() || AUTO || cachedRegion() || "ny"; }
+  // Tue Dec 29 2026: first render uses the local region only (hash, else the last good /geo answer, else NY/NJ/CT).
+  var SHOWN = null;
+  function localRegion() { return hashRegion() || cachedRegion() || "ny"; }
   function region() { return activeRegion() === "nh" ? "r2" : "r1"; }
   try { window.__ndSignOut = signOut; } catch (e) {}
   function start(key, info) {
     $("lock").hidden = true; $("msg").hidden = false; $("msg").textContent = "Loading…";
     $("bar").hidden = true; // region buttons removed; Sign out lives in the dashboard itself
-    var ready = hashRegion() ? Promise.resolve() : detectRegion();
-    return ready.then(function () { return load(key, region()); }).then(function (buf) {
+    SHOWN = localRegion();
+    return load(key, SHOWN === "nh" ? "r2" : "r1").then(function (buf) {
       var P = {};
       window.__PHOTOS__ = P;
       window.__ND_PHOTOS_DONE__ = false;
@@ -270,7 +271,46 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
     });
   }
   function openDash(key, info, ev, alreadyLogged) {
-    return (hashRegion() ? Promise.resolve() : detectRegion()).then(function () { if (!alreadyLogged) beacon(ev); return start(key, info); });
+    if (!alreadyLogged) beacon(ev); // fire-and-forget
+    return start(key, info);
+  }
+  // Background /geo re-check (never blocks). If the visitor moved to the other region, remember it and reload once.
+  function backgroundGeo() {
+    if (hashRegion()) return;
+    detectRegion().then(function (v) {
+      if ((v === "nh" || v === "ny") && SHOWN && v === SHOWN) { try { sessionStorage.removeItem("nd_geo_reload"); } catch (e) {} }
+      if ((v === "nh" || v === "ny") && SHOWN && v !== SHOWN && cachedRegion() === v) {
+        var mark = "nd_geo_reload";
+        var prev = null; try { prev = sessionStorage.getItem(mark); } catch (e) {}
+        if (prev === v) return; // already reloaded for this answer; avoid loops
+        try { sessionStorage.setItem(mark, v); } catch (e) {}
+        location.reload();
+      }
+    }).catch(function () {});
+  }
+  // Tue Dec 29 2026: approximate current location for the shared ZIP default (Railway /geo lat/lon/zip/city). Background only,
+  // never blocks render, never saved: every fresh open asks again so people on the move get where they are now.
+  function backgroundLocation() {
+    var ctrl = null; try { ctrl = typeof AbortController !== "undefined" ? new AbortController() : null; } catch (e) {}
+    var timer = setTimeout(function () { try { if (ctrl) ctrl.abort(); } catch (e) {} }, 15000);
+    try {
+      fetch(GEO_URL, { method: "GET", credentials: "omit", cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) {
+          clearTimeout(timer);
+          if (!j || !j.ok) return;
+          window.__ND_GEO__ = { region: j.region || null, lat: typeof j.lat === "number" ? j.lat : null, lon: typeof j.lon === "number" ? j.lon : null, zip: j.zip || null, city: j.city || null };
+          try { window.dispatchEvent(new Event("nd-geo")); } catch (e) {}
+        }, function () { clearTimeout(timer); });
+    } catch (e) { clearTimeout(timer); }
+  }
+  // Background saved-session re-check against Railway /unlock (logs the session open, signs out revoked users). Never blocks.
+  function backgroundSessionCheck(o) {
+    if (typeof o.pw !== "string" || !o.pw) { beacon("session_open"); return; }
+    serverUnlock(o.pw, "session_open").then(function (res) {
+      if (res.kind === "denied") { clearStore(); location.reload(); return; }
+      if (res.kind !== "ok") beacon("session_open"); // Railway unreachable: keep the old fallback log
+    }).catch(function () {});
   }
   window.addEventListener("hashchange", function () { location.reload(); });
   if (!window.crypto || !crypto.subtle || typeof DecompressionStream === "undefined") { showLock("This browser is too old to open the dashboard."); $("go").disabled = true; return; }
@@ -278,20 +318,13 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
     var o = readStore();
     if (!o) { showLock(""); return; }
     prefetchRegion();
-    var localOpen = function () {
-      // Railway unreachable (or an older saved session without the password): use the saved key locally.
-      return storedKey(o).then(function (key) { return check(key).then(function (info) { return openDash(key, info, "session_open", false); }); })
-        .catch(function () { clearStore(); showLock(""); });
-    };
-    if (typeof o.pw !== "string" || !o.pw) return localOpen();
-    return serverUnlock(o.pw, "session_open").then(function (res) {
-      if (res.kind === "denied") { clearStore(); showLock(""); return; }
-      if (res.kind === "ok") {
-        return derive(res.key, M).then(function (key) { return check(key).then(function (info) { return openDash(key, info, "session_open", true); }); })
-          .catch(function () { clearStore(); showLock(""); });
-      }
-      return localOpen();
-    });
+    // Tue Dec 29 2026: trust the saved key on this device and render immediately. The Railway /unlock re-check
+    // (which logs the session open and signs out revoked users) and the /geo region check run in the background.
+    return storedKey(o).then(function (key) {
+      return check(key).then(function (info) {
+        return start(key, info).then(function () { backgroundSessionCheck(o); backgroundGeo(); backgroundLocation(); });
+      });
+    }).catch(function () { clearStore(); showLock(""); });
   }).catch(function () { showLock("Could not load. Check your connection and reload."); });
   $("f").addEventListener("submit", function (ev) {
     ev.preventDefault();
@@ -310,7 +343,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Hel
       return check(got.key).then(function (info) {
         return saveStore(got.key, pw, got.user).then(function () {
           $("pw").value = "";
-          return openDash(got.key, info, "unlock", logged);
+          return start(got.key, info).then(function () { if (!logged) beacon("unlock"); backgroundGeo(); backgroundLocation(); });
         });
       });
     }).catch(function (err) {
